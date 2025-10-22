@@ -18,7 +18,6 @@ export default function Home() {
     width: "min(720px, 100%)",
   };
   const btn: React.CSSProperties = {
-    appearance: "none",
     border: "1px solid #e5e7eb",
     background: "#ffffff",
     color: "#1f2937",

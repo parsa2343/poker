@@ -1,13 +1,16 @@
 import { createBrowserRouter } from "react-router-dom";
 import Home from "./pages/Home";
-import StartGame from "./pages/StartGame"; // <-- make sure this is here
+import StartGame from "./pages/StartGame";
+import History from "./pages/History";
+import GameDetails from "./pages/GameDetails";
+import Leaderboard from "./pages/Leaderboard";
 
-function History() { return <div style={{ padding: 24 }}>History Page</div>; }
-function Leaderboard() { return <div style={{ padding: 24 }}>Leaderboards Page</div>; }
-
-export const router = createBrowserRouter([
+const router = createBrowserRouter([
   { path: "/", element: <Home /> },
-  { path: "/new", element: <StartGame /> }, // <-- use it here
+  { path: "/new", element: <StartGame /> },
   { path: "/history", element: <History /> },
+  { path: "/history/:id", element: <GameDetails /> },
   { path: "/leaderboard", element: <Leaderboard /> },
 ]);
+
+export default router;

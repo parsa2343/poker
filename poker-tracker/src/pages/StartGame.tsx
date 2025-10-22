@@ -1,11 +1,6 @@
 import React from "react";
 import { useNavigate } from "react-router-dom";
-import {
-  readXlsxFile,
-  createEmptyMasterWorkbook,
-  upsertGameWorksheet,
-  exportWorkbook,
-} from "../utils/xlsx.ts";
+import { saveGame, getAllPlayerNames } from "../utils/storage";
 
 type Player = { name: string; buyIn: number; final?: number };
 type Phase = "buyins" | "finals" | "result";
@@ -13,46 +8,46 @@ type Transfer = { from: string; to: string; amount: number; checked?: boolean };
 
 export default function StartGame() {
   const navigate = useNavigate();
+
   const [players, setPlayers] = React.useState<Player[]>([{ name: "", buyIn: 0 }]);
   const [phase, setPhase] = React.useState<Phase>("buyins");
   const [confirmingEnd, setConfirmingEnd] = React.useState(false);
   const [settlements, setSettlements] = React.useState<Transfer[]>([]);
   const [error, setError] = React.useState<string | null>(null);
+  const [info, setInfo] = React.useState<string | null>(null);
+  const [saving, setSaving] = React.useState(false);
+
+  const [allNames, setAllNames] = React.useState<string[]>([]);
+  const [openPickerFor, setOpenPickerFor] = React.useState<number | null>(null);
+
   const [gameDate] = React.useState<string>(() => new Date().toISOString().slice(0, 10));
 
-  // Master workbook state (kept in memory)
-  const [masterWb, setMasterWb] = React.useState<any | null>(null);
-  const [masterFileName, setMasterFileName] = React.useState<string>("poker_master.xlsx");
-
-  const onChooseMaster = async (file: File | null) => {
-    if (!file) return;
+  React.useEffect(() => {
     try {
-      const wb = await readXlsxFile(file);
-      setMasterWb(wb);
-      setMasterFileName(file.name);
-      setError(null);
-    } catch (e) {
-      console.error(e);
-      setError("Failed to read the selected Excel file.");
+      const names = getAllPlayerNames();
+      setAllNames(names);
+    } catch {
+      setAllNames([]);
     }
-  };
+  }, []);
 
   const updatePlayer = (index: number, patch: Partial<Player>) =>
     setPlayers((prev) => prev.map((p, i) => (i === index ? { ...p, ...patch } : p)));
 
   const addPlayer = () => setPlayers((prev) => [...prev, { name: "", buyIn: 0 }]);
-
   const removePlayer = (index: number) =>
     setPlayers((prev) => prev.filter((_, i) => i !== index));
+
+  const toWholeDollar = (v: any) => Math.max(0, Math.floor(Number(v) || 0));
 
   const cleanPlayers = (ps: Player[]) =>
     ps
       .map((p) => ({
         name: p.name.trim(),
-        buyIn: Math.max(0, Math.floor(Number(p.buyIn) || 0)),
+        buyIn: toWholeDollar(p.buyIn),
         final:
           p.final !== undefined && p.final !== null && (p.final as any) !== ""
-            ? Math.max(0, Math.floor(Number(p.final)))
+            ? toWholeDollar(p.final)
             : undefined,
       }))
       .filter((p) => p.name.length > 0);
@@ -61,12 +56,13 @@ export default function StartGame() {
 
   const handleEndGame = () => {
     setError(null);
+    setInfo(null);
     const cleaned = cleanPlayers(players);
     if (cleaned.length < 2) {
       setError("Please enter at least two players.");
       return;
     }
-    if (cleaned.some((p) => p.buyIn < 0 || Number.isNaN(p.buyIn))) {
+    if (cleaned.some((p) => Number.isNaN(p.buyIn) || p.buyIn < 0)) {
       setError("Buy-in must be a non-negative whole dollar amount.");
       return;
     }
@@ -93,8 +89,8 @@ export default function StartGame() {
 
   const computeSettlements = () => {
     setError(null);
+    setInfo(null);
     const cleaned = cleanPlayers(players);
-
     const totalsErr = validateTotals(cleaned);
     if (totalsErr) {
       setError(totalsErr);
@@ -110,15 +106,12 @@ export default function StartGame() {
     let payers = nets.filter((n) => n.net < 0).sort((a, b) => a.net - b.net);
 
     const transfers: Transfer[] = [];
-    let i = 0,
-      j = 0;
+    let i = 0, j = 0;
 
-    // Greedy matching minimizes number of transfers between groups
     while (i < payers.length && j < receivers.length) {
       const payer = payers[i];
       const receiver = receivers[j];
       const amount = Math.min(-payer.net, receiver.net);
-
       if (amount > 0) {
         transfers.push({ from: payer.name, to: receiver.name, amount, checked: false });
         payer.net += amount;
@@ -138,10 +131,20 @@ export default function StartGame() {
   const goBackToFinals = () => {
     setPhase("finals");
     setError(null);
+    setInfo(null);
   };
 
-  const saveIntoMasterAndReturnHome = async () => {
+  const totalsValid = React.useMemo(() => {
+    const cleaned = cleanPlayers(players);
+    return !validateTotals(cleaned);
+  }, [players]);
+
+  const saveAndReturnHome = async () => {
     try {
+      setSaving(true);
+      setError(null);
+      setInfo(null);
+
       const cleaned = cleanPlayers(players);
       const totalsErr = validateTotals(cleaned);
       if (totalsErr) {
@@ -149,67 +152,97 @@ export default function StartGame() {
         return;
       }
 
-      // Obtain or create master workbook
-      let wb = masterWb;
-      if (!wb) wb = createEmptyMasterWorkbook();
-
-      // Upsert this game as two sheets: <date> and <date>__Settlements
-      upsertGameWorksheet(wb, {
+      const result = saveGame({
         date: gameDate,
-        players: cleaned.map((p) => ({
-          name: p.name,
-          buyIn: p.buyIn,
-          final: p.final as number,
-        })),
-        settlements: settlements.map((s) => ({
-          from: s.from,
-          to: s.to,
-          amount: s.amount,
-        })),
+        players: cleaned.map((p) => ({ name: p.name, buyIn: p.buyIn, final: p.final! })),
+        settlements: settlements.map((s) => ({ from: s.from, to: s.to, amount: s.amount })),
       });
 
-      // Export updated master
-      exportWorkbook(wb, masterFileName);
-      setMasterWb(wb);
+      if ("error" in result) {
+        setError(result.error);
+        return;
+      }
 
-      navigate("/"); // back to Home
-    } catch (e) {
+      setInfo(`Saved! Game id: ${result.id}`);
+      setTimeout(() => navigate("/"), 600);
+    } catch (e: any) {
       console.error(e);
-      setError("Failed to save to the master Excel file.");
+      setError(e?.message || "Failed to save game.");
+    } finally {
+      setSaving(false);
     }
+  };
+
+  const renderNameCell = (p: Player, idx: number) => {
+    const filteredNames =
+      p.name.trim().length > 0
+        ? allNames.filter((n) => n.toLowerCase().includes(p.name.trim().toLowerCase()) && n !== p.name)
+        : allNames;
+
+    const isOpen = openPickerFor === idx;
+
+    return (
+      <div style={{ position: "relative" }}>
+        <div style={{ display: "flex", gap: 6 }}>
+          <input
+            placeholder="Player name"
+            style={styles.input}
+            value={p.name}
+            onChange={(e) => updatePlayer(idx, { name: e.target.value })}
+            onFocus={() => setOpenPickerFor(null)}
+          />
+          <button
+            type="button"
+            style={styles.namePickerBtn}
+            onClick={() => setOpenPickerFor((cur) => (cur === idx ? null : idx))}
+            aria-label="Pick from past names"
+            title="Pick from past names"
+          >
+            ▼
+          </button>
+        </div>
+        {isOpen && filteredNames.length > 0 && (
+          <div style={styles.dropdown}>
+            <ul style={{ listStyle: "none", margin: 0, padding: 0, maxHeight: 180, overflowY: "auto" }}>
+              {filteredNames.map((n) => (
+                <li key={n}>
+                  <button
+                    type="button"
+                    style={styles.dropdownItem}
+                    onClick={() => {
+                      updatePlayer(idx, { name: n });
+                      setOpenPickerFor(null);
+                    }}
+                  >
+                    {n}
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+      </div>
+    );
   };
 
   return (
     <div style={styles.container}>
       <div style={styles.card}>
-        <h2 style={styles.title}>Start Game</h2>
-        <p style={{ margin: "0 0 8px 0", color: "#6b7280" }}>Date: {gameDate}</p>
-
-        {/* Choose or create master workbook */}
-        <div style={styles.row}>
-          <label style={{ fontWeight: 600 }}>Master Excel:</label>
-          <input
-            type="file"
-            accept=".xlsx"
-            onChange={(e) => onChooseMaster(e.target.files?.[0] ?? null)}
-          />
-          <button
-            style={styles.btnSecondary}
-            onClick={() => {
-              setMasterWb(createEmptyMasterWorkbook());
-              setMasterFileName("poker_master.xlsx");
-              setError(null);
-              alert("New master workbook created in memory. Saving will download it.");
-            }}
-          >
-            New Master
-          </button>
-          {masterWb && <span style={styles.muted}>Loaded: {masterFileName}</span>}
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+          <h2 style={styles.title}>Start Game</h2>
+          <button style={styles.btnSecondary} onClick={() => navigate("/")}>Back</button>
         </div>
+
+        <p style={{ margin: "0 0 8px 0", color: "#6b7280" }}>Date: {gameDate}</p>
 
         {error && (
           <div style={styles.errorBox}>
             <strong>Error:</strong> {error}
+          </div>
+        )}
+        {info && (
+          <div style={styles.infoBox}>
+            <strong>{info}</strong>
           </div>
         )}
 
@@ -227,28 +260,20 @@ export default function StartGame() {
               <tbody>
                 {players.map((p, idx) => (
                   <tr key={idx}>
-                    <td style={styles.td}>
-                      <input
-                        placeholder="Player name"
-                        style={styles.input}
-                        value={p.name}
-                        onChange={(e) => updatePlayer(idx, { name: e.target.value })}
-                      />
-                    </td>
+                    <td style={styles.td}>{renderNameCell(p, idx)}</td>
                     <td style={styles.td}>
                       <input
                         type="number"
                         min={0}
                         step={1}
-                        placeholder="0"
                         style={styles.input}
-                        value={p.buyIn}
+                        value={p.buyIn === 0 ? "" : p.buyIn}
                         onChange={(e) =>
-                          updatePlayer(idx, {
-                            buyIn: Math.max(0, Math.floor(Number(e.target.value) || 0)),
-                          })
+                            updatePlayer(idx, {
+                            buyIn: e.target.value === "" ? 0 : toWholeDollar(e.target.value),
+                            })
                         }
-                      />
+                        />
                     </td>
                     <td style={styles.td}>
                       {players.length > 1 && (
@@ -319,7 +344,7 @@ export default function StartGame() {
                             final:
                               e.target.value === ""
                                 ? undefined
-                                : Math.max(0, Math.floor(Number(e.target.value) || 0)),
+                                : toWholeDollar(e.target.value),
                           })
                         }
                       />
@@ -344,9 +369,6 @@ export default function StartGame() {
         {phase === "result" && (
           <>
             <h3 style={{ marginTop: 0 }}>Settlements</h3>
-            <p style={styles.muted}>
-              Check off transfers as they’re completed. Use “Back” to adjust final balances and recalculate.
-            </p>
             {settlements.length === 0 ? (
               <p style={styles.muted}>Everyone is settled. No transfers needed.</p>
             ) : (
@@ -375,11 +397,11 @@ export default function StartGame() {
               <div style={{ flex: 1 }} />
               <button
                 style={styles.btnPrimary}
-                onClick={saveIntoMasterAndReturnHome}
-                disabled={!masterWb} // require a master (either loaded or created)
-                title={!masterWb ? "Choose or create a master Excel first" : "Save to master"}
+                onClick={saveAndReturnHome}
+                disabled={!totalsValid || saving}
+                title={!totalsValid ? "Totals must match" : saving ? "Saving..." : "Save"}
               >
-                Save
+                {saving ? "Saving..." : "Save"}
               </button>
             </div>
           </>
@@ -421,6 +443,14 @@ const styles: Record<string, React.CSSProperties> = {
     padding: 10,
     margin: "0 0 12px 0",
   },
+  infoBox: {
+    background: "#ecfdf5",
+    color: "#065f46",
+    border: "1px solid #a7f3d0",
+    borderRadius: 10,
+    padding: 10,
+    margin: "0 0 12px 0",
+  },
   table: { width: "100%", borderCollapse: "collapse" },
   th: {
     textAlign: "left",
@@ -448,7 +478,6 @@ const styles: Record<string, React.CSSProperties> = {
     flexWrap: "wrap",
   },
   btnPrimary: {
-    appearance: "none",
     border: "1px solid #111827",
     background: "#111827",
     color: "#fff",
@@ -459,7 +488,6 @@ const styles: Record<string, React.CSSProperties> = {
     cursor: "pointer",
   },
   btnSecondary: {
-    appearance: "none",
     border: "1px solid #e5e7eb",
     background: "#fff",
     color: "#1f2937",
@@ -469,13 +497,40 @@ const styles: Record<string, React.CSSProperties> = {
     fontWeight: 600,
     cursor: "pointer",
   },
-  confirmBox: {
+  namePickerBtn: {
     border: "1px solid #e5e7eb",
-    borderRadius: 10,
-    padding: 12,
-    background: "#fff7ed",
-    display: "grid",
-    gap: 10,
-    marginTop: 10,
+    background: "#fff",
+    color: "#1f2937",
+    borderRadius: 8,
+    padding: "0 8px",
+    fontSize: 16,
+    fontWeight: 600,
+    cursor: "pointer",
+    lineHeight: "36px",
+    height: 36,
+    alignSelf: "stretch",
+  },
+  dropdown: {
+    position: "absolute",
+    zIndex: 10,
+    top: "100%",
+    left: 0,
+    right: 0,
+    background: "#fff",
+    border: "1px solid #e5e7eb",
+    borderRadius: 8,
+    padding: 6,
+    boxShadow: "0 8px 24px rgba(0,0,0,0.08)",
+    marginTop: 4,
+  },
+  dropdownItem: {
+    display: "block",
+    width: "100%",
+    textAlign: "left",
+    background: "transparent",
+    border: "none",
+    padding: "8px 10px",
+    borderRadius: 6,
+    cursor: "pointer",
   },
 };
