@@ -1,116 +1,220 @@
 import React from "react";
 import { useNavigate, useParams } from "react-router-dom";
-import { readGameById } from "../utils/storage";
+import Layout from "../components/Layout";
+import { readGameById, updateGameById, type Game } from "../utils/storage";
+import {
+  formatCurrency,
+  formatSettlementsText,
+  toCents,
+  fromCents,
+} from "../utils/settlements";
+import { formatDuration } from "../utils/analytics";
 
 export default function GameDetails() {
   const navigate = useNavigate();
   const { id = "" } = useParams();
-  const game = React.useMemo(() => readGameById(id), [id]);
+  const [game, setGame] = React.useState<Game | null>(() => readGameById(id));
+  const [copied, setCopied] = React.useState(false);
+
+  React.useEffect(() => {
+    setGame(readGameById(id));
+  }, [id]);
 
   if (!game) {
     return (
-      <div style={styles.container}>
-        <div style={styles.card}>
-          <h2 style={styles.title}>Game Not Found</h2>
-          <p style={styles.muted}>The game with id "{id}" was not found.</p>
-          <button style={styles.btnSecondary} onClick={() => navigate("/history")}>Back to History</button>
+      <Layout>
+        <div className="card">
+          <h1 className="page-title">Session Not Found</h1>
+          <p className="text-muted">The session with ID &quot;{id}&quot; was not found.</p>
+          <button className="btn" onClick={() => navigate("/history")}>
+            ← Back to History
+          </button>
         </div>
-      </div>
+      </Layout>
     );
   }
 
-  const totalBuy = game.players.reduce((a, p) => a + p.buyIn, 0);
-  const totalFin = game.players.reduce((a, p) => a + p.final, 0);
+  const totalBuy = fromCents(game.players.reduce((a, p) => a + toCents(p.buyIn), 0));
+  const totalFin = fromCents(game.players.reduce((a, p) => a + toCents(p.final), 0));
+  const sortedPlayers = [...game.players].sort(
+    (a, b) => b.final - b.buyIn - (a.final - a.buyIn)
+  );
+
+  const togglePaid = (idx: number) => {
+    const res = updateGameById(game.id, (prev) => ({
+      ...prev,
+      settlements: prev.settlements.map((s, i) =>
+        i === idx ? { ...s, paid: !s.paid } : s
+      ),
+    }));
+    if ("ok" in res) {
+      setGame(res.game);
+    }
+  };
+
+  const handleCopy = async () => {
+    const text = formatSettlementsText(
+      game.settlements,
+      `${game.title || "Poker Settlement"} (${game.date})`
+    );
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1800);
+    } catch {
+      prompt("Copy settlement summary:", text);
+    }
+  };
+
+  const unpaidCount = game.settlements.filter((s) => !s.paid).length;
 
   return (
-    <div style={styles.container}>
-      <div style={styles.card}>
-        <h2 style={styles.title}>Game Details</h2>
-        <p style={{ marginTop: 0, color: "#6b7280" }}>
-          Date: <strong>{game.date}</strong> • ID: <strong>{game.id}</strong>
-        </p>
+    <Layout>
+      <div className="stack-lg">
+        <div className="page-header">
+          <div>
+            <h1 className="page-title">{game.title || "Cash Game Session"}</h1>
+            <p className="page-subtitle mono">
+              {game.date}
+              {game.durationMinutes ? ` • ${formatDuration(game.durationMinutes)}` : ""}
+              {` • ID: ${game.id}`}
+            </p>
+          </div>
+          <button className="btn" onClick={() => navigate("/history")}>
+            ← Back to History
+          </button>
+        </div>
 
-        <h3>Players</h3>
-        <table style={styles.table}>
-          <thead>
-            <tr>
-              <th style={styles.th}>Player</th>
-              <th style={styles.th}>Buy-In ($)</th>
-              <th style={styles.th}>Final ($)</th>
-              <th style={styles.th}>Net ($)</th>
-            </tr>
-          </thead>
-          <tbody>
-            {game.players.map((p, i) => (
-              <tr key={i}>
-                <td style={styles.td}>{p.name}</td>
-                <td style={styles.td}>${p.buyIn}</td>
-                <td style={styles.td}>${p.final}</td>
-                <td style={styles.td}>${p.final - p.buyIn}</td>
-              </tr>
-            ))}
-          </tbody>
-          <tfoot>
-            <tr>
-              <td style={styles.td}><strong>Totals</strong></td>
-              <td style={styles.td}><strong>${totalBuy}</strong></td>
-              <td style={styles.td}><strong>${totalFin}</strong></td>
-              <td style={styles.td}><strong>${totalFin - totalBuy}</strong></td>
-            </tr>
-          </tfoot>
-        </table>
+        <div
+          style={{
+            display: "grid",
+            gridTemplateColumns: "repeat(auto-fit, minmax(320px, 1fr))",
+            gap: 16,
+            alignItems: "start",
+          }}
+        >
+          {/* Players Table */}
+          <div className="card">
+            <h2 className="card-title">Player Results</h2>
+            <div className="table-wrap">
+              <table className="table">
+                <thead>
+                  <tr>
+                    <th>Player</th>
+                    <th className="right">Buy-In</th>
+                    <th className="right">Final</th>
+                    <th className="right">Up/Down</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {sortedPlayers.map((p, i) => {
+                    const net = fromCents(toCents(p.final) - toCents(p.buyIn));
+                    return (
+                      <tr key={i}>
+                        <td>
+                          <strong>{p.name}</strong>
+                        </td>
+                        <td className="right mono">{formatCurrency(p.buyIn)}</td>
+                        <td className="right mono">{formatCurrency(p.final)}</td>
+                        <td className="right mono">
+                          <span className={net > 0 ? "text-up" : net < 0 ? "text-down" : "text-muted"}>
+                            {formatCurrency(net, { signed: true })}
+                          </span>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+                <tfoot>
+                  <tr>
+                    <td>
+                      <strong>Totals</strong>
+                    </td>
+                    <td className="right mono">
+                      <strong>{formatCurrency(totalBuy)}</strong>
+                    </td>
+                    <td className="right mono">
+                      <strong>{formatCurrency(totalFin)}</strong>
+                    </td>
+                    <td className="right mono">
+                      <strong>{formatCurrency(totalFin - totalBuy, { signed: true })}</strong>
+                    </td>
+                  </tr>
+                </tfoot>
+              </table>
+            </div>
+          </div>
 
-        <h3 style={{ marginTop: 18 }}>Settlements</h3>
-        {game.settlements.length === 0 ? (
-          <p style={styles.muted}>No transfers needed.</p>
-        ) : (
-          <ul style={{ paddingLeft: 18 }}>
-            {game.settlements.map((s, i) => (
-              <li key={i}>
-                <strong>{s.from}</strong> pays <strong>{s.to}</strong> <strong>${s.amount}</strong>
-              </li>
-            ))}
-          </ul>
-        )}
+          {/* Settlements Card */}
+          <div className="card stack-md">
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+              <h2 className="card-title" style={{ margin: 0 }}>
+                Who Pays Who
+              </h2>
+              {game.settlements.length > 0 && (
+                unpaidCount === 0 ? (
+                  <span className="badge badge-up">All Paid</span>
+                ) : (
+                  <span className="badge badge-warn">{unpaidCount} Unpaid</span>
+                )
+              )}
+            </div>
 
-        <div style={{ marginTop: 16 }}>
-          <button style={styles.btnSecondary} onClick={() => navigate("/history")}>Back to History</button>
+            {game.settlements.length === 0 ? (
+              <p className="text-muted" style={{ margin: 0 }}>
+                No transfers needed.
+              </p>
+            ) : (
+              <div className="stack-md" style={{ gap: 8 }}>
+                {game.settlements.map((s, i) => (
+                  <label
+                    key={i}
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 10,
+                      padding: "10px 12px",
+                      borderRadius: "var(--radius-sm)",
+                      border: "1px solid var(--border)",
+                      background: s.paid ? "var(--up-bg)" : "var(--surface-subtle)",
+                      cursor: "pointer",
+                      textDecoration: s.paid ? "line-through" : "none",
+                      opacity: s.paid ? 0.8 : 1,
+                    }}
+                  >
+                    <span style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                      <input
+                        type="checkbox"
+                        checked={!!s.paid}
+                        onChange={() => togglePaid(i)}
+                      />
+                      <span>
+                        <strong>{s.from}</strong> <span className="text-muted">pays</span>{" "}
+                        <strong>{s.to}</strong>
+                      </span>
+                    </span>
+                    <span className="mono" style={{ fontWeight: 700 }}>
+                      {formatCurrency(s.amount)}
+                    </span>
+                  </label>
+                ))}
+              </div>
+            )}
+
+            <div>
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={game.settlements.length === 0}
+                onClick={handleCopy}
+              >
+                {copied ? "Copied!" : "Copy Settlement Summary"}
+              </button>
+            </div>
+          </div>
         </div>
       </div>
-    </div>
+    </Layout>
   );
 }
-
-const styles: Record<string, React.CSSProperties> = {
-  container: {
-    minHeight: "100vh",
-    display: "grid",
-    placeItems: "center",
-    padding: 24,
-    background: "#f6f7fb",
-    color: "#1f2937",
-  },
-  card: {
-    width: "min(900px, 100%)",
-    background: "#fff",
-    border: "1px solid #e5e7eb",
-    borderRadius: 12,
-    padding: 16,
-    boxShadow: "0 1px 2px rgba(0,0,0,0.03)",
-  },
-  title: { margin: "0 0 12px 0", fontSize: 24, fontWeight: 700 },
-  muted: { color: "#6b7280" },
-  table: { width: "100%", borderCollapse: "collapse" },
-  th: { textAlign: "left", padding: "10px 8px", borderBottom: "1px solid #e5e7eb", color: "#6b7280", fontWeight: 600 },
-  td: { padding: "8px", borderBottom: "1px solid #f1f5f9" },
-  btnSecondary: {
-    border: "1px solid #e5e7eb",
-    background: "#fff",
-    color: "#1f2937",
-    borderRadius: 10,
-    padding: "8px 12px",
-    fontSize: 14,
-    fontWeight: 600,
-    cursor: "pointer",
-  },
-};

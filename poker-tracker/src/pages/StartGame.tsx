@@ -1,536 +1,648 @@
 import React from "react";
 import { useNavigate } from "react-router-dom";
-import { saveGame, getAllPlayerNames } from "../utils/storage";
+import Layout from "../components/Layout";
+import { saveGame, getAllPlayerNames, rememberPlayerNames } from "../utils/storage";
+import {
+  computeOptimalSettlements,
+  formatCurrency,
+  formatSettlementsText,
+  toCents,
+  fromCents,
+  type SettlementTransfer,
+} from "../utils/settlements";
 
 type Player = { name: string; buyIn: number; final?: number };
 type Phase = "buyins" | "finals" | "result";
-type Transfer = { from: string; to: string; amount: number; checked?: boolean };
 
 export default function StartGame() {
   const navigate = useNavigate();
 
-  const [players, setPlayers] = React.useState<Player[]>([{ name: "", buyIn: 0 }]);
+  const [gameDate, setGameDate] = React.useState<string>(() =>
+    new Date().toISOString().slice(0, 10)
+  );
+  const [title, setTitle] = React.useState<string>("");
+  const [hours, setHours] = React.useState<string>("3");
+  const [minutes, setMinutes] = React.useState<string>("0");
+  const [players, setPlayers] = React.useState<Player[]>([
+    { name: "", buyIn: 0 },
+    { name: "", buyIn: 0 },
+  ]);
   const [phase, setPhase] = React.useState<Phase>("buyins");
-  const [confirmingEnd, setConfirmingEnd] = React.useState(false);
-  const [settlements, setSettlements] = React.useState<Transfer[]>([]);
+  const [settlements, setSettlements] = React.useState<SettlementTransfer[]>([]);
   const [error, setError] = React.useState<string | null>(null);
   const [info, setInfo] = React.useState<string | null>(null);
   const [saving, setSaving] = React.useState(false);
+  const [copied, setCopied] = React.useState(false);
 
-  const [allNames, setAllNames] = React.useState<string[]>([]);
-  const [openPickerFor, setOpenPickerFor] = React.useState<number | null>(null);
-
-  const [gameDate] = React.useState<string>(() => new Date().toISOString().slice(0, 10));
-
-  React.useEffect(() => {
+  const [allNames, setAllNames] = React.useState<string[]>(() => {
     try {
-      const names = getAllPlayerNames();
-      setAllNames(names);
+      return getAllPlayerNames();
     } catch {
-      setAllNames([]);
+      return [];
     }
-  }, []);
+  });
+
+  const rememberName = (raw: string) => {
+    const clean = raw.trim();
+    if (!clean) return;
+    const updated = rememberPlayerNames([clean]);
+    setAllNames(updated);
+  };
 
   const updatePlayer = (index: number, patch: Partial<Player>) =>
     setPlayers((prev) => prev.map((p, i) => (i === index ? { ...p, ...patch } : p)));
 
+  const quickAddSavedPlayer = (name: string) => {
+    const alreadyIn = players.some(
+      (p) => p.name.trim().toLowerCase() === name.toLowerCase()
+    );
+    if (alreadyIn) return;
+
+    const emptyIdx = players.findIndex((p) => p.name.trim() === "");
+    if (emptyIdx >= 0) {
+      updatePlayer(emptyIdx, { name });
+    } else {
+      setPlayers((prev) => [...prev, { name, buyIn: 0 }]);
+    }
+  };
+
+  const addRebuy = (index: number, amount: number) =>
+    setPlayers((prev) =>
+      prev.map((p, i) =>
+        i === index ? { ...p, buyIn: fromCents(toCents(p.buyIn) + toCents(amount)) } : p
+      )
+    );
+
   const addPlayer = () => setPlayers((prev) => [...prev, { name: "", buyIn: 0 }]);
   const removePlayer = (index: number) =>
-    setPlayers((prev) => prev.filter((_, i) => i !== index));
-
-  const toWholeDollar = (v: any) => Math.max(0, Math.floor(Number(v) || 0));
+    setPlayers((prev) => (prev.length > 2 ? prev.filter((_, i) => i !== index) : prev));
 
   const cleanPlayers = (ps: Player[]) =>
     ps
       .map((p) => ({
         name: p.name.trim(),
-        buyIn: toWholeDollar(p.buyIn),
+        buyIn: Math.max(0, fromCents(toCents(p.buyIn))),
         final:
-          p.final !== undefined && p.final !== null && (p.final as any) !== ""
-            ? toWholeDollar(p.final)
+          p.final !== undefined && p.final !== null && String(p.final) !== ""
+            ? Math.max(0, fromCents(toCents(p.final)))
             : undefined,
       }))
       .filter((p) => p.name.length > 0);
 
-  const sum = (ns: number[]) => ns.reduce((a, b) => a + b, 0);
+  const totalBuyIn = React.useMemo(
+    () => fromCents(players.reduce((acc, p) => acc + toCents(p.buyIn), 0)),
+    [players]
+  );
 
-  const handleEndGame = () => {
+  const totalFinal = React.useMemo(
+    () => fromCents(players.reduce((acc, p) => acc + toCents(p.final ?? 0), 0)),
+    [players]
+  );
+
+  const finalsDiscrepancy = React.useMemo(
+    () => fromCents(toCents(totalFinal) - toCents(totalBuyIn)),
+    [totalFinal, totalBuyIn]
+  );
+
+  const durationMinutes = React.useMemo(() => {
+    const h = Math.max(0, Math.floor(Number(hours) || 0));
+    const m = Math.max(0, Math.min(59, Math.floor(Number(minutes) || 0)));
+    const total = h * 60 + m;
+    return total > 0 ? total : undefined;
+  }, [hours, minutes]);
+
+  const goToFinals = () => {
     setError(null);
     setInfo(null);
     const cleaned = cleanPlayers(players);
     if (cleaned.length < 2) {
-      setError("Please enter at least two players.");
+      setError("Please enter at least two named players.");
       return;
     }
-    if (cleaned.some((p) => Number.isNaN(p.buyIn) || p.buyIn < 0)) {
-      setError("Buy-in must be a non-negative whole dollar amount.");
-      return;
+    const seen = new Set<string>();
+    for (const p of cleaned) {
+      const k = p.name.toLowerCase();
+      if (seen.has(k)) {
+        setError(`Duplicate player "${p.name}". Combine their buy-ins into one row.`);
+        return;
+      }
+      seen.add(k);
     }
+    setAllNames(rememberPlayerNames(cleaned.map((p) => p.name)));
     setPlayers(cleaned);
-    setConfirmingEnd(true);
-  };
-
-  const confirmEndGame = (confirmed: boolean) => {
-    setConfirmingEnd(false);
-    if (!confirmed) return;
     setPhase("finals");
   };
 
-  const validateTotals = (ps: Player[]): string | null => {
-    const totalBuyIns = sum(ps.map((p) => p.buyIn));
-    const finalsProvided = ps.every((p) => p.final !== undefined && !Number.isNaN(p.final));
-    if (!finalsProvided) return "Please provide final balances for all players (whole dollars).";
-    const totalFinals = sum(ps.map((p) => p.final as number));
-    if (totalBuyIns !== totalFinals) {
-      return `Totals do not match. Buy-ins = $${totalBuyIns}, Finals = $${totalFinals}. They must be equal.`;
-    }
-    return null;
-  };
-
-  const computeSettlements = () => {
+  const computeAndProceed = () => {
     setError(null);
     setInfo(null);
     const cleaned = cleanPlayers(players);
-    const totalsErr = validateTotals(cleaned);
-    if (totalsErr) {
-      setError(totalsErr);
+
+    const missingFinal = cleaned.some((p) => p.final === undefined || Number.isNaN(p.final));
+    if (missingFinal) {
+      setError("Please enter final stack balances for all players (enter 0 if busted).");
       return;
     }
 
-    const nets = cleaned.map((p) => ({
-      name: p.name,
-      net: (p.final as number) - p.buyIn,
-    }));
+    const { transfers, discrepancy } = computeOptimalSettlements(
+      cleaned.map((p) => ({
+        name: p.name,
+        net: fromCents(toCents(p.final!) - toCents(p.buyIn)),
+      }))
+    );
 
-    let receivers = nets.filter((n) => n.net > 0).sort((a, b) => b.net - a.net);
-    let payers = nets.filter((n) => n.net < 0).sort((a, b) => a.net - b.net);
-
-    const transfers: Transfer[] = [];
-    let i = 0, j = 0;
-
-    while (i < payers.length && j < receivers.length) {
-      const payer = payers[i];
-      const receiver = receivers[j];
-      const amount = Math.min(-payer.net, receiver.net);
-      if (amount > 0) {
-        transfers.push({ from: payer.name, to: receiver.name, amount, checked: false });
-        payer.net += amount;
-        receiver.net -= amount;
-      }
-      if (payer.net === 0) i++;
-      if (receiver.net === 0) j++;
+    if (toCents(discrepancy) !== 0) {
+      setError(
+        `Totals do not match. Buy-ins = ${formatCurrency(totalBuyIn)}, Finals = ${formatCurrency(
+          totalFinal
+        )} (off by ${formatCurrency(discrepancy, { signed: true })}).`
+      );
+      return;
     }
 
     setSettlements(transfers);
     setPhase("result");
   };
 
-  const toggleTransferChecked = (idx: number) =>
-    setSettlements((prev) => prev.map((t, i) => (i === idx ? { ...t, checked: !t.checked } : t)));
+  const toggleTransferPaid = (idx: number) =>
+    setSettlements((prev) =>
+      prev.map((t, i) => (i === idx ? { ...t, paid: !t.paid } : t))
+    );
 
-  const goBackToFinals = () => {
-    setPhase("finals");
-    setError(null);
-    setInfo(null);
-  };
-
-  const totalsValid = React.useMemo(() => {
-    const cleaned = cleanPlayers(players);
-    return !validateTotals(cleaned);
-  }, [players]);
-
-  const saveAndReturnHome = async () => {
+  const handleCopy = async () => {
+    const text = formatSettlementsText(
+      settlements,
+      `${title.trim() || "Poker Settlement"} (${gameDate})`
+    );
     try {
-      setSaving(true);
-      setError(null);
-      setInfo(null);
-
-      const cleaned = cleanPlayers(players);
-      const totalsErr = validateTotals(cleaned);
-      if (totalsErr) {
-        setError(totalsErr);
-        return;
-      }
-
-      const result = saveGame({
-        date: gameDate,
-        players: cleaned.map((p) => ({ name: p.name, buyIn: p.buyIn, final: p.final! })),
-        settlements: settlements.map((s) => ({ from: s.from, to: s.to, amount: s.amount })),
-      });
-
-      if ("error" in result) {
-        setError(result.error);
-        return;
-      }
-
-      setInfo(`Saved! Game id: ${result.id}`);
-      setTimeout(() => navigate("/"), 600);
-    } catch (e: any) {
-      console.error(e);
-      setError(e?.message || "Failed to save game.");
-    } finally {
-      setSaving(false);
+      await navigator.clipboard.writeText(text);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1800);
+    } catch {
+      prompt("Copy settlement summary:", text);
     }
   };
 
-  const renderNameCell = (p: Player, idx: number) => {
-    const filteredNames =
-      p.name.trim().length > 0
-        ? allNames.filter((n) => n.toLowerCase().includes(p.name.trim().toLowerCase()) && n !== p.name)
-        : allNames;
+  const saveAndFinish = () => {
+    setSaving(true);
+    setError(null);
+    setInfo(null);
 
-    const isOpen = openPickerFor === idx;
+    const cleaned = cleanPlayers(players);
+    const result = saveGame({
+      date: gameDate,
+      title: title.trim() || undefined,
+      durationMinutes,
+      players: cleaned.map((p) => ({
+        name: p.name,
+        buyIn: p.buyIn,
+        final: p.final ?? 0,
+      })),
+      settlements,
+    });
 
-    return (
-      <div style={{ position: "relative" }}>
-        <div style={{ display: "flex", gap: 6 }}>
-          <input
-            placeholder="Player name"
-            style={styles.input}
-            value={p.name}
-            onChange={(e) => updatePlayer(idx, { name: e.target.value })}
-            onFocus={() => setOpenPickerFor(null)}
-          />
-          <button
-            type="button"
-            style={styles.namePickerBtn}
-            onClick={() => setOpenPickerFor((cur) => (cur === idx ? null : idx))}
-            aria-label="Pick from past names"
-            title="Pick from past names"
-          >
-            ▼
-          </button>
-        </div>
-        {isOpen && filteredNames.length > 0 && (
-          <div style={styles.dropdown}>
-            <ul style={{ listStyle: "none", margin: 0, padding: 0, maxHeight: 180, overflowY: "auto" }}>
-              {filteredNames.map((n) => (
-                <li key={n}>
-                  <button
-                    type="button"
-                    style={styles.dropdownItem}
-                    onClick={() => {
-                      updatePlayer(idx, { name: n });
-                      setOpenPickerFor(null);
-                    }}
-                  >
-                    {n}
-                  </button>
-                </li>
-              ))}
-            </ul>
-          </div>
-        )}
-      </div>
-    );
+    if ("error" in result) {
+      setError(result.error);
+      setSaving(false);
+      return;
+    }
+
+    setInfo(`Session saved (${result.id})!`);
+    setTimeout(() => navigate(`/history/${encodeURIComponent(result.id)}`), 450);
   };
 
+  const activeLowerSet = new Set(players.map((p) => p.name.trim().toLowerCase()).filter(Boolean));
+
   return (
-    <div style={styles.container}>
-      <div style={styles.card}>
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-          <h2 style={styles.title}>Start Game</h2>
-          <button style={styles.btnSecondary} onClick={() => navigate("/")}>Back</button>
+    <Layout>
+      <div className="stack-lg">
+        <div className="page-header">
+          <div>
+            <h1 className="page-title">New Poker Session</h1>
+            <p className="page-subtitle">
+              Tap saved players, track buy-ins &amp; session time, and settle who pays who.
+            </p>
+          </div>
+          <div className="segmented" aria-label="Session progress">
+            <span className={`segmented-btn ${phase === "buyins" ? "active" : ""}`}>
+              1. Buy-Ins
+            </span>
+            <span className={`segmented-btn ${phase === "finals" ? "active" : ""}`}>
+              2. Cash-Outs
+            </span>
+            <span className={`segmented-btn ${phase === "result" ? "active" : ""}`}>
+              3. Settle Up
+            </span>
+          </div>
         </div>
 
-        <p style={{ margin: "0 0 8px 0", color: "#6b7280" }}>Date: {gameDate}</p>
+        <datalist id="start-past-names">
+          {allNames.map((n) => (
+            <option key={n} value={n} />
+          ))}
+        </datalist>
 
-        {error && (
-          <div style={styles.errorBox}>
-            <strong>Error:</strong> {error}
-          </div>
-        )}
-        {info && (
-          <div style={styles.infoBox}>
-            <strong>{info}</strong>
-          </div>
-        )}
-
-        {phase === "buyins" && (
-          <>
-            <p style={styles.muted}>Enter players and their buy-ins (whole dollars).</p>
-            <table style={styles.table}>
-              <thead>
-                <tr>
-                  <th style={styles.th}>Name</th>
-                  <th style={styles.th}>Buy In ($)</th>
-                  <th style={styles.th} />
-                </tr>
-              </thead>
-              <tbody>
-                {players.map((p, idx) => (
-                  <tr key={idx}>
-                    <td style={styles.td}>{renderNameCell(p, idx)}</td>
-                    <td style={styles.td}>
-                      <input
-                        type="number"
-                        min={0}
-                        step={1}
-                        style={styles.input}
-                        value={p.buyIn === 0 ? "" : p.buyIn}
-                        onChange={(e) =>
-                            updatePlayer(idx, {
-                            buyIn: e.target.value === "" ? 0 : toWholeDollar(e.target.value),
-                            })
-                        }
-                        />
-                    </td>
-                    <td style={styles.td}>
-                      {players.length > 1 && (
-                        <button style={styles.btnSecondary} onClick={() => removePlayer(idx)}>
-                          Remove
-                        </button>
-                      )}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-
-            <div style={styles.row}>
-              <button style={styles.btnSecondary} onClick={addPlayer}>
-                + Add Player
-              </button>
-              <div style={{ flex: 1 }} />
-              <button style={styles.btnPrimary} onClick={handleEndGame}>
-                End Game
-              </button>
+        <div className="card stack-md">
+          {/* Date, Title & Session Duration */}
+          <div
+            style={{
+              display: "grid",
+              gridTemplateColumns: "repeat(auto-fit, minmax(175px, 1fr))",
+              gap: 12,
+            }}
+          >
+            <div>
+              <label className="label" htmlFor="game-date">
+                Session Date
+              </label>
+              <input
+                id="game-date"
+                type="date"
+                className="input mono"
+                value={gameDate}
+                onChange={(e) => setGameDate(e.target.value)}
+                disabled={phase === "result"}
+              />
             </div>
+            <div>
+              <label className="label" htmlFor="game-title">
+                Session Name / Stakes
+              </label>
+              <input
+                id="game-title"
+                type="text"
+                className="input"
+                placeholder="e.g. Friday $0.50/$1"
+                value={title}
+                onChange={(e) => setTitle(e.target.value)}
+                disabled={phase === "result"}
+              />
+            </div>
+            <div>
+              <label className="label" htmlFor="game-hours">
+                Session Time (Hrs / Mins)
+              </label>
+              <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                <input
+                  id="game-hours"
+                  type="number"
+                  min={0}
+                  max={48}
+                  className="input mono"
+                  style={{ width: 72 }}
+                  value={hours}
+                  onChange={(e) => setHours(e.target.value)}
+                  disabled={phase === "result"}
+                  aria-label="Session hours"
+                />
+                <span className="text-muted" style={{ fontSize: 13 }}>h</span>
+                <input
+                  id="game-minutes"
+                  type="number"
+                  min={0}
+                  max={59}
+                  className="input mono"
+                  style={{ width: 72 }}
+                  value={minutes}
+                  onChange={(e) => setMinutes(e.target.value)}
+                  disabled={phase === "result"}
+                  aria-label="Session minutes"
+                />
+                <span className="text-muted" style={{ fontSize: 13 }}>m</span>
+              </div>
+            </div>
+          </div>
 
-            {confirmingEnd && (
-              <div style={styles.confirmBox}>
-                <p style={{ margin: 0 }}>
-                  Are you sure you want to end the game and enter final balances?
-                </p>
-                <div style={styles.row}>
-                  <button style={styles.btnSecondary} onClick={() => setConfirmingEnd(false)}>
-                    Cancel
+          {error && <div className="alert alert-error">{error}</div>}
+          {info && <div className="alert alert-success">{info}</div>}
+
+          {/* Phase 1: Buy-Ins */}
+          {phase === "buyins" && (
+            <>
+              {allNames.length > 0 && (
+                <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                  <span className="text-muted" style={{ fontSize: 12, fontWeight: 600 }}>
+                    Saved Players:
+                  </span>
+                  {allNames.map((n) => {
+                    const added = activeLowerSet.has(n.toLowerCase());
+                    return (
+                      <button
+                        key={n}
+                        type="button"
+                        className="btn btn-sm"
+                        disabled={added}
+                        onClick={() => quickAddSavedPlayer(n)}
+                        style={{
+                          borderRadius: 999,
+                          padding: "4px 10px",
+                          fontSize: 12,
+                          background: added ? "var(--accent-soft)" : undefined,
+                          color: added ? "var(--accent-ink)" : undefined,
+                        }}
+                      >
+                        {added ? `✓ ${n}` : `+ ${n}`}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              <div className="table-wrap">
+                <table className="table">
+                  <thead>
+                    <tr>
+                      <th>Player</th>
+                      <th>Buy-In ($)</th>
+                      <th>Quick Rebuy</th>
+                      <th />
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {players.map((p, idx) => (
+                      <tr key={idx}>
+                        <td style={{ minWidth: 150 }}>
+                          <input
+                            list="start-past-names"
+                            placeholder={`Player ${idx + 1}`}
+                            className="input"
+                            value={p.name}
+                            onChange={(e) => updatePlayer(idx, { name: e.target.value })}
+                            onBlur={(e) => rememberName(e.target.value)}
+                          />
+                        </td>
+                        <td style={{ minWidth: 110 }}>
+                          <input
+                            type="number"
+                            min={0}
+                            step="any"
+                            placeholder="0"
+                            className="input mono"
+                            value={p.buyIn === 0 ? "" : p.buyIn}
+                            onChange={(e) =>
+                              updatePlayer(idx, {
+                                buyIn: e.target.value === "" ? 0 : Math.max(0, Number(e.target.value) || 0),
+                              })
+                            }
+                          />
+                        </td>
+                        <td>
+                          <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
+                            {[10, 20, 50].map((amt) => (
+                              <button
+                                key={amt}
+                                type="button"
+                                className="btn btn-sm"
+                                onClick={() => addRebuy(idx, amt)}
+                                title={`Add $${amt} rebuy`}
+                              >
+                                +${amt}
+                              </button>
+                            ))}
+                          </div>
+                        </td>
+                        <td style={{ width: 42 }}>
+                          {players.length > 2 && (
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              onClick={() => removePlayer(idx)}
+                              aria-label="Remove player"
+                            >
+                              ✕
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+
+              <div
+                style={{
+                  display: "flex",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                  flexWrap: "wrap",
+                  gap: 12,
+                }}
+              >
+                <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+                  <button type="button" className="btn" onClick={addPlayer}>
+                    + Add Player
                   </button>
-                  <button style={styles.btnPrimary} onClick={() => confirmEndGame(true)}>
-                    Yes, continue
+                  <span className="text-muted" style={{ fontSize: 14 }}>
+                    Table Pot: <strong className="mono">{formatCurrency(totalBuyIn)}</strong>
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  id="newgame-cashout-btn"
+                  className="btn btn-primary"
+                  onClick={goToFinals}
+                >
+                  Cash Out &amp; Enter Finals →
+                </button>
+              </div>
+            </>
+          )}
+
+          {/* Phase 2: Finals */}
+          {phase === "finals" && (
+            <>
+              <div
+                style={{
+                  display: "flex",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                  flexWrap: "wrap",
+                  gap: 8,
+                }}
+              >
+                <span className="text-muted" style={{ fontSize: 14 }}>
+                  Enter each player&apos;s final chip value (0 if busted).
+                </span>
+                {toCents(finalsDiscrepancy) === 0 ? (
+                  <span className="badge badge-up">Balanced ({formatCurrency(totalBuyIn)})</span>
+                ) : (
+                  <span className="badge badge-warn">
+                    Off by {formatCurrency(finalsDiscrepancy, { signed: true })}
+                  </span>
+                )}
+              </div>
+
+              <div className="table-wrap">
+                <table className="table">
+                  <thead>
+                    <tr>
+                      <th>Player</th>
+                      <th className="right">Buy-In</th>
+                      <th>Final Stack ($)</th>
+                      <th className="right">Net Up/Down</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {players.map((p, idx) => {
+                      const net =
+                        p.final !== undefined
+                          ? fromCents(toCents(p.final) - toCents(p.buyIn))
+                          : null;
+                      return (
+                        <tr key={idx}>
+                          <td>
+                            <strong>{p.name}</strong>
+                          </td>
+                          <td className="right mono">{formatCurrency(p.buyIn)}</td>
+                          <td style={{ minWidth: 120 }}>
+                            <input
+                              type="number"
+                              min={0}
+                              step="any"
+                              placeholder="0"
+                              className="input mono"
+                              value={p.final ?? ""}
+                              onChange={(e) =>
+                                updatePlayer(idx, {
+                                  final:
+                                    e.target.value === ""
+                                      ? undefined
+                                      : Math.max(0, Number(e.target.value) || 0),
+                                })
+                              }
+                            />
+                          </td>
+                          <td className="right mono">
+                            {net === null ? (
+                              <span className="text-muted">—</span>
+                            ) : (
+                              <span className={net >= 0 ? "text-up" : "text-down"}>
+                                {formatCurrency(net, { signed: true })}
+                              </span>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                  <tfoot>
+                    <tr>
+                      <td>
+                        <strong>Totals</strong>
+                      </td>
+                      <td className="right mono">
+                        <strong>{formatCurrency(totalBuyIn)}</strong>
+                      </td>
+                      <td className="mono">
+                        <strong>{formatCurrency(totalFinal)}</strong>
+                      </td>
+                      <td className="right mono">
+                        <strong
+                          className={
+                            toCents(finalsDiscrepancy) === 0 ? "text-up" : "text-down"
+                          }
+                        >
+                          {formatCurrency(finalsDiscrepancy, { signed: true })}
+                        </strong>
+                      </td>
+                    </tr>
+                  </tfoot>
+                </table>
+              </div>
+
+              <div style={{ display: "flex", justifyContent: "space-between", gap: 10 }}>
+                <button type="button" className="btn" onClick={() => setPhase("buyins")}>
+                  ← Back to Buy-Ins
+                </button>
+                <button
+                  type="button"
+                  id="newgame-settle-btn"
+                  className="btn btn-primary"
+                  onClick={computeAndProceed}
+                >
+                  Calculate Who Pays Who →
+                </button>
+              </div>
+            </>
+          )}
+
+          {/* Phase 3: Settlements */}
+          {phase === "result" && (
+            <>
+              <h2 className="card-title" style={{ marginBottom: 4 }}>
+                Settlements
+              </h2>
+              {settlements.length === 0 ? (
+                <p className="text-muted">Everyone broke even. No transfers needed.</p>
+              ) : (
+                <div className="stack-md" style={{ gap: 8 }}>
+                  {settlements.map((s, i) => (
+                    <label
+                      key={i}
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 10,
+                        padding: "10px 12px",
+                        borderRadius: "var(--radius-sm)",
+                        border: "1px solid var(--border)",
+                        background: s.paid ? "var(--up-bg)" : "var(--surface-subtle)",
+                        cursor: "pointer",
+                        textDecoration: s.paid ? "line-through" : "none",
+                      }}
+                    >
+                      <span style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                        <input
+                          type="checkbox"
+                          checked={!!s.paid}
+                          onChange={() => toggleTransferPaid(i)}
+                        />
+                        <span>
+                          <strong>{s.from}</strong> <span className="text-muted">pays</span>{" "}
+                          <strong>{s.to}</strong>
+                        </span>
+                      </span>
+                      <span className="mono" style={{ fontWeight: 700 }}>
+                        {formatCurrency(s.amount)}
+                      </span>
+                    </label>
+                  ))}
+                </div>
+              )}
+
+              <div
+                style={{
+                  display: "flex",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                  flexWrap: "wrap",
+                  gap: 10,
+                  paddingTop: 6,
+                }}
+              >
+                <button type="button" className="btn" onClick={() => setPhase("finals")}>
+                  ← Back to Cash-Outs
+                </button>
+                <div style={{ display: "flex", gap: 8 }}>
+                  <button type="button" className="btn" onClick={handleCopy}>
+                    {copied ? "Copied!" : "Copy Summary"}
+                  </button>
+                  <button
+                    type="button"
+                    id="newgame-save-btn"
+                    className="btn btn-primary"
+                    onClick={saveAndFinish}
+                    disabled={saving}
+                  >
+                    {saving ? "Saving..." : "Save Session"}
                   </button>
                 </div>
               </div>
-            )}
-          </>
-        )}
-
-        {phase === "finals" && (
-          <>
-            <p style={styles.muted}>Enter each player’s final balance (whole dollars).</p>
-            <table style={styles.table}>
-              <thead>
-                <tr>
-                  <th style={styles.th}>Name</th>
-                  <th style={styles.th}>Buy In ($)</th>
-                  <th style={styles.th}>Final Balance ($)</th>
-                </tr>
-              </thead>
-              <tbody>
-                {players.map((p, idx) => (
-                  <tr key={idx}>
-                    <td style={styles.td}>{p.name}</td>
-                    <td style={styles.td}>${p.buyIn}</td>
-                    <td style={styles.td}>
-                      <input
-                        type="number"
-                        min={0}
-                        step={1}
-                        placeholder="0"
-                        style={styles.input}
-                        value={p.final ?? ""}
-                        onChange={(e) =>
-                          updatePlayer(idx, {
-                            final:
-                              e.target.value === ""
-                                ? undefined
-                                : toWholeDollar(e.target.value),
-                          })
-                        }
-                      />
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-
-            <div style={styles.row}>
-              <button style={styles.btnSecondary} onClick={() => setPhase("buyins")}>
-                Back
-              </button>
-              <div style={{ flex: 1 }} />
-              <button style={styles.btnPrimary} onClick={computeSettlements}>
-                Done
-              </button>
-            </div>
-          </>
-        )}
-
-        {phase === "result" && (
-          <>
-            <h3 style={{ marginTop: 0 }}>Settlements</h3>
-            {settlements.length === 0 ? (
-              <p style={styles.muted}>Everyone is settled. No transfers needed.</p>
-            ) : (
-              <ul style={{ paddingLeft: 18, marginTop: 8 }}>
-                {settlements.map((s, i) => (
-                  <li key={i} style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 6 }}>
-                    <input
-                      type="checkbox"
-                      checked={!!s.checked}
-                      onChange={() => toggleTransferChecked(i)}
-                      aria-label={`Mark transfer ${s.from} -> ${s.to} $${s.amount} as completed`}
-                    />
-                    <span>
-                      <strong>{s.from}</strong> pays <strong>{s.to}</strong>{" "}
-                      <strong>${s.amount}</strong>
-                    </span>
-                  </li>
-                ))}
-              </ul>
-            )}
-
-            <div style={styles.row}>
-              <button style={styles.btnSecondary} onClick={goBackToFinals}>
-                Back
-              </button>
-              <div style={{ flex: 1 }} />
-              <button
-                style={styles.btnPrimary}
-                onClick={saveAndReturnHome}
-                disabled={!totalsValid || saving}
-                title={!totalsValid ? "Totals must match" : saving ? "Saving..." : "Save"}
-              >
-                {saving ? "Saving..." : "Save"}
-              </button>
-            </div>
-          </>
-        )}
+            </>
+          )}
+        </div>
       </div>
-    </div>
+    </Layout>
   );
 }
-
-const styles: Record<string, React.CSSProperties> = {
-  container: {
-    minHeight: "100vh",
-    display: "grid",
-    placeItems: "center",
-    padding: 24,
-    background: "#f6f7fb",
-    color: "#1f2937",
-  },
-  card: {
-    width: "min(900px, 100%)",
-    background: "#fff",
-    border: "1px solid #e5e7eb",
-    borderRadius: 12,
-    padding: 16,
-    boxShadow: "0 1px 2px rgba(0,0,0,0.03)",
-  },
-  title: {
-    margin: "0 0 8px 0",
-    fontSize: 24,
-    fontWeight: 700,
-    letterSpacing: "-0.01em",
-  },
-  muted: { color: "#6b7280", margin: "4px 0 16px 0" },
-  errorBox: {
-    background: "#fff1f2",
-    color: "#b91c1c",
-    border: "1px solid #fecdd3",
-    borderRadius: 10,
-    padding: 10,
-    margin: "0 0 12px 0",
-  },
-  infoBox: {
-    background: "#ecfdf5",
-    color: "#065f46",
-    border: "1px solid #a7f3d0",
-    borderRadius: 10,
-    padding: 10,
-    margin: "0 0 12px 0",
-  },
-  table: { width: "100%", borderCollapse: "collapse" },
-  th: {
-    textAlign: "left",
-    padding: "10px 8px",
-    borderBottom: "1px solid #e5e7eb",
-    color: "#6b7280",
-    fontWeight: 600,
-  },
-  td: {
-    padding: "8px",
-    borderBottom: "1px solid #f1f5f9",
-  },
-  input: {
-    width: "100%",
-    padding: "8px 10px",
-    border: "1px solid #e5e7eb",
-    borderRadius: 8,
-    background: "#fff",
-  },
-  row: {
-    display: "flex",
-    gap: 8,
-    marginTop: 12,
-    alignItems: "center",
-    flexWrap: "wrap",
-  },
-  btnPrimary: {
-    border: "1px solid #111827",
-    background: "#111827",
-    color: "#fff",
-    borderRadius: 10,
-    padding: "10px 14px",
-    fontSize: 15,
-    fontWeight: 600,
-    cursor: "pointer",
-  },
-  btnSecondary: {
-    border: "1px solid #e5e7eb",
-    background: "#fff",
-    color: "#1f2937",
-    borderRadius: 10,
-    padding: "10px 14px",
-    fontSize: 15,
-    fontWeight: 600,
-    cursor: "pointer",
-  },
-  namePickerBtn: {
-    border: "1px solid #e5e7eb",
-    background: "#fff",
-    color: "#1f2937",
-    borderRadius: 8,
-    padding: "0 8px",
-    fontSize: 16,
-    fontWeight: 600,
-    cursor: "pointer",
-    lineHeight: "36px",
-    height: 36,
-    alignSelf: "stretch",
-  },
-  dropdown: {
-    position: "absolute",
-    zIndex: 10,
-    top: "100%",
-    left: 0,
-    right: 0,
-    background: "#fff",
-    border: "1px solid #e5e7eb",
-    borderRadius: 8,
-    padding: 6,
-    boxShadow: "0 8px 24px rgba(0,0,0,0.08)",
-    marginTop: 4,
-  },
-  dropdownItem: {
-    display: "block",
-    width: "100%",
-    textAlign: "left",
-    background: "transparent",
-    border: "none",
-    padding: "8px 10px",
-    borderRadius: 6,
-    cursor: "pointer",
-  },
-};
